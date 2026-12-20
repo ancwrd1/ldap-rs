@@ -16,6 +16,7 @@ pub(crate) use tls::{TlsBackend, TlsKind};
 mod tls {
     #[cfg(feature = "tls-native-tls")]
     use native_tls::TlsConnector;
+    use std::sync::Arc;
 
     #[cfg(feature = "tls-rustls")]
     pub use rustls::ClientConfig;
@@ -47,7 +48,9 @@ mod tls {
         #[cfg(feature = "tls-rustls")]
         fn default() -> Self {
             Self::Rustls(
-                ClientConfig::builder()
+                ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
+                    .with_safe_default_protocol_versions()
+                    .unwrap()
                     .with_platform_verifier()
                     .unwrap()
                     .with_no_client_auth(),

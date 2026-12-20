@@ -32,7 +32,7 @@ rustls-platform-verifier = { version = "0.7", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-pretty_env_logger = "0.5"
+pretty_env_logger = "0.6"
 
 [features]
 default = ["tls-rustls"]
