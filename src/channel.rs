@@ -1,6 +1,6 @@
 //! Low-level LDAP channel operations
 
-use std::{io, net::ToSocketAddrs, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 
 use futures::{
     StreamExt, TryStreamExt,
@@ -15,8 +15,9 @@ use tokio::{
     net::TcpStream,
 };
 
+#[cfg(tls)]
+use crate::options::TlsBackend;
 use crate::{
-    TlsBackend,
     codec::LdapCodec,
     error::Error,
     options::{TlsKind, TlsOptions},
@@ -24,10 +25,13 @@ use crate::{
 
 const CHANNEL_SIZE: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(tls)]
+const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub type LdapMessageSender = Sender<LdapMessage>;
 pub type LdapMessageReceiver = Receiver<LdapMessage>;
 
+#[cfg(tls)]
 trait TlsStream: AsyncRead + AsyncWrite + Unpin + Send {}
 
 #[cfg(feature = "tls-native-tls")]
@@ -87,6 +91,26 @@ where
     (tx_out, rx_in)
 }
 
+/// Connect to the first reachable address, with a timeout for each of them
+async fn connect_tcp(addresses: impl IntoIterator<Item = SocketAddr>) -> ChannelResult<TcpStream> {
+    let mut last_error = io_error("Address resolution error").into();
+
+    for address in addresses {
+        let result = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(address)).await;
+        last_error = match result {
+            Ok(Ok(stream)) => {
+                debug!("Connection established to {address}");
+                return Ok(stream);
+            }
+            Ok(Err(e)) => e.into(),
+            Err(e) => e.into(),
+        };
+        debug!("Connection failed to {address}: {last_error}");
+    }
+
+    Err(last_error)
+}
+
 /// LDAP channel errors
 #[derive(Debug, thiserror::Error)]
 pub enum ChannelError {
@@ -135,13 +159,8 @@ impl LdapChannel {
     /// Connect to a server
     /// Returns a pair of (sender, receiver) endpoints
     pub async fn connect(self, tls_options: TlsOptions) -> ChannelResult<(LdapMessageSender, LdapMessageReceiver)> {
-        let mut addrs = (self.address.as_ref(), self.port).to_socket_addrs()?;
-        let address = addrs.next().ok_or_else(|| io_error("Address resolution error"))?;
-
-        // TCP connect with a timeout
-        let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&address)).await??;
-
-        debug!("Connection established to {address}");
+        let addresses = tokio::net::lookup_host((self.address.as_str(), self.port)).await?;
+        let stream = connect_tcp(addresses).await?;
 
         let channel = match tls_options.kind {
             TlsKind::Plain => make_channel(stream),
@@ -153,22 +172,28 @@ impl LdapChannel {
         Ok(channel)
     }
 
+    #[cfg(tls)]
     async fn tls_connect<S>(&self, tls_options: TlsOptions, stream: S) -> ChannelResult<Box<dyn TlsStream>>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        match tls_options.backend.unwrap_or_default() {
-            #[cfg(feature = "tls-native-tls")]
-            TlsBackend::Native(connector) => Ok(Box::new(
-                self.tls_connect_native_tls(tls_options.domain_name, connector, stream)
-                    .await?,
-            )),
-            #[cfg(feature = "tls-rustls")]
-            TlsBackend::Rustls(client_config) => Ok(Box::new(
-                self.tls_connect_rustls(tls_options.domain_name, client_config, stream)
-                    .await?,
-            )),
-        }
+        let backend = tls_options.backend.unwrap_or_default();
+        let handshake = async {
+            let stream: Box<dyn TlsStream> = match backend {
+                #[cfg(feature = "tls-native-tls")]
+                TlsBackend::Native(connector) => Box::new(
+                    self.tls_connect_native_tls(tls_options.domain_name, connector, stream)
+                        .await?,
+                ),
+                #[cfg(feature = "tls-rustls")]
+                TlsBackend::Rustls(client_config) => Box::new(
+                    self.tls_connect_rustls(tls_options.domain_name, client_config, stream)
+                        .await?,
+                ),
+            };
+            Ok(stream)
+        };
+        tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, handshake).await?
     }
 
     #[cfg(tls)]
@@ -328,6 +353,38 @@ mod tests {
         };
         assert!(res.is_ok());
         assert_eq!(counter.load(Ordering::SeqCst), 2);
+    }
+
+    #[cfg(tls)]
+    #[tokio::test(start_paused = true)]
+    async fn test_tls_handshake_timeout() {
+        // the peer stays open but never answers; paused time advances to the next timer automatically
+        let (stream, _peer) = tokio::io::duplex(65536);
+        let channel = LdapChannel::for_client("localhost", 636);
+        let handshake = channel.tls_connect(TlsOptions::tls(), stream);
+
+        let res = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT * 2, handshake).await;
+
+        assert!(matches!(res, Ok(Err(ChannelError::ConnectTimeout(_)))));
+    }
+
+    #[tokio::test]
+    async fn test_connect_tries_all_addresses() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reachable = listener.local_addr().unwrap();
+
+        // nothing listens on the port after the listener is dropped
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let unreachable = closed.local_addr().unwrap();
+        drop(closed);
+
+        let stream = connect_tcp([unreachable, reachable]).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), reachable);
+
+        let res = connect_tcp([unreachable]).await;
+        assert!(matches!(res, Err(ChannelError::IoError(e)) if e.kind() == io::ErrorKind::ConnectionRefused));
+
+        assert!(connect_tcp([]).await.is_err());
     }
 
     #[tokio::test]

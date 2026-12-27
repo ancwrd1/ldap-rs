@@ -3,6 +3,7 @@
 use std::{
     collections::VecDeque,
     convert::{TryFrom, TryInto},
+    io,
     pin::Pin,
     sync::{
         Arc, RwLock,
@@ -34,6 +35,22 @@ fn check_result(result: LdapResult) -> Result<()> {
         Ok(())
     } else {
         Err(Error::OperationFailed(result.into()))
+    }
+}
+
+/// Choose a SASL security layer from the ones offered by the server (RFC 4752, section 3.1).
+/// Returns a response which selects no security layer, as this is the only supported option.
+#[cfg(feature = "gssapi")]
+fn select_security_layer(offer: &[u8]) -> Result<[u8; 4]> {
+    const NO_SECURITY_LAYER: u8 = 1;
+
+    match offer {
+        // bit mask of the supported layers, followed by the maximum message size
+        [layers, _, _, _] if layers & NO_SECURITY_LAYER != 0 => Ok([NO_SECURITY_LAYER, 0, 0, 0]),
+        [_, _, _, _] => Err(Error::GssApiError(
+            "Server requires SASL protection which is not supported, use TLS instead".to_owned(),
+        )),
+        _ => Err(Error::GssApiError("Invalid SASL security layer offer".to_owned())),
     }
 }
 
@@ -121,12 +138,20 @@ impl LdapClient {
         BindRequest::new(3, String::new().into(), auth_choice)
     }
 
-    /// Perform a simple bind operation with username and password
+    /// Perform a simple bind operation with username and password.
+    ///
+    /// An empty password with a non-empty username is rejected with an [`Error::Io`] of kind `InvalidInput`,
+    /// because servers may report success for such a request without verifying the user (RFC 4513, section 5.1.2).
+    /// Use an empty username and password for an anonymous bind.
     pub async fn simple_bind<U, P>(&mut self, username: U, password: P) -> Result<()>
     where
         U: AsRef<str>,
         P: AsRef<str>,
     {
+        if password.as_ref().is_empty() && !username.as_ref().is_empty() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "Empty password is not allowed").into());
+        }
+
         let auth_choice = AuthenticationChoice::Simple(password.as_ref().as_bytes().into());
         let req = BindRequest::new(3, username.as_ref().to_owned().into(), auth_choice);
         self.do_bind(req).await?;
@@ -148,8 +173,6 @@ impl LdapClient {
     pub async fn sasl_gssapi_bind<S: AsRef<str>>(&mut self, realm: S) -> Result<()> {
         // GSSAPI code credits: https://github.com/inejge/ldap3
         use cross_krb5::{ClientCtx, InitiateFlags, K5Ctx, Step};
-
-        const SASL_RECV_MAX_SIZE: u32 = 0x0200_0000;
 
         let spn = format!("ldap/{}", realm.as_ref());
 
@@ -180,16 +203,17 @@ impl LdapClient {
         let req = self.new_sasl_bind_req("GSSAPI", None);
         let response = self.do_bind(req).await?;
 
-        if response.server_sasl_creds.is_none() {
-            return Err(Error::NoSaslCredentials);
-        }
+        let token = response.server_sasl_creds.ok_or(Error::NoSaslCredentials)?;
+        let offer = client_ctx
+            .unwrap(&token)
+            .map_err(|e| Error::GssApiError(e.to_string()))?;
 
-        let recv_max_size = SASL_RECV_MAX_SIZE.to_be_bytes();
-        let size_msg = client_ctx
-            .wrap(true, &recv_max_size)
-            .map_err(|e| Error::GssApiError(format!("{}", e)))?;
+        let layer = select_security_layer(&offer)?;
+        let layer_msg = client_ctx
+            .wrap(false, &layer)
+            .map_err(|e| Error::GssApiError(e.to_string()))?;
 
-        let req = self.new_sasl_bind_req("GSSAPI", Some(size_msg.as_ref()));
+        let req = self.new_sasl_bind_req("GSSAPI", Some(layer_msg.as_ref()));
         self.do_bind(req).await?;
 
         Ok(())
@@ -406,10 +430,10 @@ impl Stream for Pages {
 
         match Pin::new(self.inner.as_mut().unwrap()).poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
-            Poll::Ready(Ok(entries)) => {
+            Poll::Ready(result) => {
+                // The completed future must not be polled again
                 self.inner = None;
-                Poll::Ready(Some(Ok(entries)))
+                Poll::Ready(Some(result))
             }
         }
     }
@@ -471,5 +495,68 @@ impl Stream for SearchEntries {
             };
             return rc;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    use super::*;
+
+    #[tokio::test]
+    async fn test_empty_password() {
+        // successful BindResponse with id 2
+        const BIND_OK: &[u8] = &[0x30, 12, 2, 1, 2, 0x61, 7, 0x0a, 1, 0, 4, 0, 4, 0];
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            while socket.read(&mut buf).await.unwrap() > 0 {
+                socket.write_all(BIND_OK).await.unwrap();
+            }
+        });
+
+        let mut client = LdapClient::builder("127.0.0.1").port(port).connect().await.unwrap();
+
+        let res = client.simple_bind("cn=admin", "").await;
+        assert!(matches!(res, Err(Error::Io(e)) if e.kind() == io::ErrorKind::InvalidInput));
+
+        // anonymous bind is still allowed
+        client.simple_bind("", "").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_paged_search_ends_after_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut client = LdapClient::builder("127.0.0.1").port(port).connect().await.unwrap();
+
+        drop(listener.accept().await.unwrap());
+        // fails when the client has noticed the disconnection
+        client.whoami().await.unwrap_err();
+
+        let mut pages = client.search_paged(SearchRequest::root_dse(), 10);
+        assert!(matches!(pages.next().await, Some(Err(_))));
+        assert!(pages.next().await.is_none());
+    }
+
+    #[cfg(feature = "gssapi")]
+    #[test]
+    fn test_select_security_layer() {
+        // all layers, no layer only
+        assert_eq!(select_security_layer(&[7, 0, 0xff, 0xff]).unwrap(), [1, 0, 0, 0]);
+        assert_eq!(select_security_layer(&[1, 0, 0, 0]).unwrap(), [1, 0, 0, 0]);
+        // integrity and confidentiality only
+        assert!(select_security_layer(&[6, 0, 0xff, 0xff]).is_err());
+        // malformed
+        assert!(select_security_layer(&[]).is_err());
+        assert!(select_security_layer(&[1, 0, 0]).is_err());
     }
 }

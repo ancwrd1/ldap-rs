@@ -74,7 +74,7 @@ impl SearchRequestBuilder {
         self
     }
 
-    /// Set a search filter
+    /// Set a search filter. Use [`escape_filter_value`](crate::escape_filter_value) for untrusted values
     pub fn filter<S: AsRef<str>>(mut self, filter: S) -> Self {
         filter.as_ref().clone_into(&mut self.filter);
         self

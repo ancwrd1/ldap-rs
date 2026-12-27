@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, fmt::Write, sync::LazyLock};
 
 use bytes::Bytes;
 use pest::{
@@ -37,6 +37,36 @@ fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
     static HEX_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([\da-fA-F]{2})").unwrap());
 
     HEX_RE.replace_all(s, |caps: &Captures| [hex2b(&caps[1])])
+}
+
+/// Escape a value for use in a search filter (RFC 4515).
+///
+/// Untrusted input must be escaped, otherwise it can change the meaning of the filter.
+/// Accepts both strings and binary values. All bytes which are special in filters or
+/// outside of the ASCII range are encoded as `\\xx`.
+///
+/// The function is for assertion values only: do not use it for attribute names, distinguished names
+/// or complete filters.
+///
+/// ```
+/// use ldap_rs::escape_filter_value;
+///
+/// let user = "*)(uid=admin";
+/// let filter = format!("(uid={})", escape_filter_value(user));
+/// assert_eq!(filter, r"(uid=\2a\29\28uid=admin)");
+/// ```
+pub fn escape_filter_value<V: AsRef<[u8]>>(value: V) -> String {
+    let value = value.as_ref();
+    let mut escaped = String::with_capacity(value.len());
+    for &byte in value {
+        match byte {
+            b'*' | b'(' | b')' | b'\\' | 0 | 0x80.. => {
+                let _ = write!(escaped, "\\{byte:02x}");
+            }
+            _ => escaped.push(byte as char),
+        }
+    }
+    escaped
 }
 
 #[derive(Parser)]
@@ -79,7 +109,7 @@ fn parse_extensible(pairs: RulePairs) -> Filter {
         match pair.as_rule() {
             Rule::ruleid => assertion.matching_rule = Some(as_ldap_string(as_bytes(&pair))),
             Rule::ident => assertion.r#type = Some(as_ldap_string(as_bytes(&pair))),
-            Rule::string => assertion.match_value = as_bytes(&pair).as_ref().into(),
+            Rule::string | Rule::empty => assertion.match_value = as_bytes(&pair).as_ref().into(),
             Rule::dnattr => assertion.dn_attributes = true,
             _ => panic!("Unexpected rule"),
         }
@@ -121,6 +151,112 @@ fn parse_set(pairs: RulePairs) -> SetOf<Filter> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_escape_round_trip() {
+        let all_bytes = (0..=255).collect::<Vec<u8>>();
+
+        for value in [
+            all_bytes.as_slice(),
+            b"*",
+            b"*)(uid=*",
+            br"\2a",
+            "J\u{fc}rgen".as_bytes(),
+        ] {
+            let filter = parse_filter(format!("(cn={})", escape_filter_value(value))).unwrap();
+            assert_eq!(
+                filter,
+                Filter::EqualityMatch(AttributeValueAssertion::new("cn".into(), value.into()))
+            );
+        }
+    }
+
+    #[test]
+    fn test_attribute_descriptions() {
+        for attr in [
+            "msDS-User-Account-Control-Computed",
+            "userCertificate;binary",
+            "cn;lang-en;x-foo",
+            "2.5.4.3",
+            "2.5.4.3;lang-en",
+            "my_attr",
+        ] {
+            assert_eq!(
+                parse_filter(format!("({attr}=x)")).unwrap(),
+                Filter::EqualityMatch(AttributeValueAssertion::new(attr.into(), b"x".as_slice().into()))
+            );
+            assert_eq!(
+                parse_filter(format!("({attr}=*)")).unwrap(),
+                Filter::Present(attr.into())
+            );
+            assert_eq!(
+                parse_filter(format!("({attr}=x*)")).unwrap(),
+                Filter::Substrings(SubstringFilter::new(
+                    attr.into(),
+                    vec![SubstringChoice::Initial(b"x".as_slice().into())]
+                ))
+            );
+        }
+
+        for filter in ["(=x)", "(cn;=x)", "(;binary=x)", "(2.5.=x)", "(.5=x)", "(c n=x)"] {
+            assert!(parse_filter(filter).is_err(), "{filter}");
+        }
+    }
+
+    #[test]
+    fn test_empty_values() {
+        let assertion = AttributeValueAssertion::new("cn".into(), b"".as_slice().into());
+
+        assert_eq!(parse_filter("(cn=)").unwrap(), Filter::EqualityMatch(assertion.clone()));
+        assert_eq!(parse_filter("(cn~=)").unwrap(), Filter::ApproxMatch(assertion.clone()));
+        assert_eq!(
+            parse_filter("(cn>=)").unwrap(),
+            Filter::GreaterOrEqual(assertion.clone())
+        );
+        assert_eq!(parse_filter("(cn<=)").unwrap(), Filter::LessOrEqual(assertion));
+        assert_eq!(
+            parse_filter("(cn:dn:=)").unwrap(),
+            Filter::ExtensibleMatch(MatchingRuleAssertion::new(
+                None,
+                Some("cn".into()),
+                b"".as_slice().into(),
+                true
+            ))
+        );
+
+        for filter in ["(cn=()", "(cn=**)", "(cn>=*)", "(cn)", "()"] {
+            assert!(parse_filter(filter).is_err(), "{filter}");
+        }
+    }
+
+    #[test]
+    fn test_named_matching_rules() {
+        for (filter, rule, attr, dn) in [
+            ("(cn:caseExactMatch:=x)", "caseExactMatch", Some("cn"), false),
+            ("(cn:dn:caseExactMatch:=x)", "caseExactMatch", Some("cn"), true),
+            ("(:caseExactMatch:=x)", "caseExactMatch", None, false),
+            ("(:dn:2.4.6.8.10:=x)", "2.4.6.8.10", None, true),
+            // a rule name which starts with "dn" is not a "dn" flag
+            ("(cn:dnMatch:=x)", "dnMatch", Some("cn"), false),
+            (
+                "(msDS-Foo:1.2.840.113556.1.4.803:=x)",
+                "1.2.840.113556.1.4.803",
+                Some("msDS-Foo"),
+                false,
+            ),
+        ] {
+            assert_eq!(
+                parse_filter(filter).unwrap(),
+                Filter::ExtensibleMatch(MatchingRuleAssertion::new(
+                    Some(rule.into()),
+                    attr.map(Into::into),
+                    b"x".as_slice().into(),
+                    dn
+                )),
+                "{filter}"
+            );
+        }
+    }
 
     #[test]
     fn test_parser() {

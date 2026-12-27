@@ -20,7 +20,8 @@ use crate::{
 
 const CHANNEL_SIZE: usize = 1024;
 
-type RequestMap = Arc<RwLock<HashMap<u32, LdapMessageSender>>>;
+// Pending requests, or None after the connection is terminated
+type RequestMap = Arc<RwLock<Option<HashMap<u32, LdapMessageSender>>>>;
 
 #[derive(Clone)]
 pub struct LdapConnection {
@@ -36,7 +37,7 @@ impl LdapConnection {
         let (channel_sender, mut channel_receiver) =
             LdapChannel::for_client(address, port).connect(tls_options).await?;
         let connection = Self {
-            requests: RequestMap::default(),
+            requests: Arc::new(RwLock::new(Some(HashMap::new()))),
             channel_sender,
         };
 
@@ -58,7 +59,8 @@ impl LdapConnection {
                         let sender = requests
                             .read()
                             .unwrap_or_else(|e| e.into_inner())
-                            .get(&msg.message_id)
+                            .as_ref()
+                            .and_then(|r| r.get(&msg.message_id))
                             .cloned();
                         if let Some(mut sender) = sender {
                             let _ = sender.send(msg).await;
@@ -67,7 +69,8 @@ impl LdapConnection {
                 }
             }
             debug!("Connection terminated");
-            requests.write().unwrap_or_else(|e| e.into_inner()).clear();
+            // Wake up pending requests and refuse the new ones
+            requests.write().unwrap_or_else(|e| e.into_inner()).take();
         });
 
         Ok(connection)
@@ -75,16 +78,26 @@ impl LdapConnection {
 
     pub async fn send_recv_stream(&mut self, msg: LdapMessage) -> Result<MessageStream, Error> {
         let id = msg.message_id;
-        self.channel_sender.send(msg).await?;
-
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
-        self.requests.write().unwrap_or_else(|e| e.into_inner()).insert(id, tx);
 
-        Ok(MessageStream {
+        // Register the request before sending it, otherwise a quick response may be lost
+        self.requests
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_mut()
+            .ok_or(Error::ConnectionClosed)?
+            .insert(id, tx);
+
+        // Unregisters the request on drop, including when sending fails or is cancelled
+        let stream = MessageStream {
             id,
             requests: self.requests.clone(),
             receiver: rx,
-        })
+        };
+
+        self.channel_sender.send(msg).await?;
+
+        Ok(stream)
     }
 
     pub async fn send(&mut self, msg: LdapMessage) -> Result<(), Error> {
@@ -117,9 +130,73 @@ impl Stream for MessageStream {
 
 impl Drop for MessageStream {
     fn drop(&mut self) {
-        self.requests
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.id);
+        if let Some(requests) = self.requests.write().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            requests.remove(&self.id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use futures::FutureExt;
+    use rasn_ldap::UnbindRequest;
+    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+
+    use super::*;
+
+    fn new_msg(id: u32) -> LdapMessage {
+        LdapMessage::new(id, ProtocolOp::UnbindRequest(UnbindRequest))
+    }
+
+    #[test]
+    fn test_request_is_registered_before_sending() {
+        // Fill up the channel so that the next send has to wait
+        let (mut channel_sender, _receiver) = mpsc::channel(0);
+        channel_sender.try_send(new_msg(1)).unwrap();
+
+        let requests: RequestMap = Arc::new(RwLock::new(Some(HashMap::new())));
+        let mut connection = LdapConnection {
+            requests: requests.clone(),
+            channel_sender,
+        };
+        let is_registered = || requests.read().unwrap().as_ref().unwrap().contains_key(&2);
+
+        let mut request = Box::pin(connection.send_recv_stream(new_msg(2)));
+        assert!(request.as_mut().now_or_never().is_none());
+        assert!(is_registered());
+
+        // Cancelled request must not stay registered
+        drop(request);
+        assert!(!is_registered());
+    }
+
+    #[tokio::test]
+    async fn test_requests_fail_after_notice_of_disconnection() {
+        // ExtendedResponse with id 0, result 'unavailable' and the notice of disconnection OID
+        let mut notice = vec![0x30, 36, 2, 1, 0, 0x78, 31, 0x0a, 1, 52, 4, 0, 4, 0, 0x8a, 22];
+        notice.extend_from_slice(oid::NOTICE_OF_DISCONNECTION_OID);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut connection = LdapConnection::connect("127.0.0.1", port, TlsOptions::default())
+            .await
+            .unwrap();
+
+        // The server keeps the socket open after the notice
+        let (mut socket, _) = listener.accept().await.unwrap();
+        socket.write_all(&notice).await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            while connection.requests.read().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("notice of disconnection is not handled");
+
+        let res = timeout(Duration::from_secs(5), connection.send_recv(new_msg(2))).await;
+        assert!(matches!(res, Ok(Err(Error::ConnectionClosed))));
     }
 }

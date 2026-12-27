@@ -1,4 +1,5 @@
 // https://datatracker.ietf.org/doc/html/rfc2254
+// https://datatracker.ietf.org/doc/html/rfc4515
 
 rfc2254    = _{ SOI ~ filter ~ EOI }
 filter     = _{ "(" ~ filtercomp ~ ")" }
@@ -8,23 +9,27 @@ or         = { "|" ~ filterlist }
 not        = { "!" ~ filter }
 filterlist = _{ filter+ }
 item       = _{ simple | present | substring | extensible }
-simple     = { attr ~ filtertype ~ value ~ !"*" }
+simple     = { attr ~ filtertype ~ assertion ~ !"*" }
 filtertype = _{ equal | approx | greater | less }
 equal      = { "=" }
 approx     = { "~=" }
 greater    = { ">=" }
 less       = { "<=" }
-extensible = { (attr ~ dnattr? ~ (":" ~ ruleid)? ~ ":=" ~ value) | (dnattr? ~ ":" ~ ruleid ~ ":=" ~ value) }
+extensible = { (attr ~ dnattr? ~ (":" ~ ruleid)? ~ ":=" ~ assertion) | (dnattr? ~ ":" ~ ruleid ~ ":=" ~ assertion) }
 present    = { attr ~ "=*" ~ !value }
 substring  = { attr ~ "=" ~ initial? ~ "*" ~ (any ~ "*")* ~ final_? }
 initial    = { value }
 any        = { value }
 final_     = { value }
 attr       = _{ ident }
-dnattr     = { ":dn" }
+dnattr     = { ":dn" ~ &":" }
+assertion  = _{ string | empty }
+empty      = { "" }
 value      = _{ string }
 string     = { (("\\" ~ ASCII_HEX_DIGIT{2}) | char)+ }
 char       = _{ !("*" | "(" | ")" | "\\" | "\u{0000}") ~ ANY }
-ident      = { (ASCII_ALPHANUMERIC | "_")+ }
-ruleid     = { int ~ ("." ~ int)* ~ "."? }
+// attribute name or OID, followed by options such as ";binary" or ";lang-en"
+ident      = { name ~ ("." ~ name)* ~ (";" ~ name)* }
+name       = _{ (ASCII_ALPHANUMERIC | "_" | "-")+ }
+ruleid     = { (int ~ ("." ~ int)* ~ "."? ~ &":") | (ASCII_ALPHA ~ (ASCII_ALPHANUMERIC | "-")*) }
 int        = { "0" | (ASCII_NONZERO_DIGIT ~ ASCII_DIGIT*) }

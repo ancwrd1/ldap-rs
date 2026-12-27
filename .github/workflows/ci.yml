@@ -2,12 +2,15 @@ name: CI
 
 on: [push, pull_request]
 
+permissions:
+  contents: read
+
 jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout code
-        uses: actions/checkout@v2
+        uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Configure Rust compiler
@@ -22,6 +25,8 @@ jobs:
         run: cargo clippy --target ${{ matrix.target }} --workspace --examples --tests -- -D warnings
       - name: Tests
         run: cargo test --target ${{ matrix.target }} --workspace --examples --tests
+      - name: Documentation tests
+        run: cargo test --target ${{ matrix.target }} --workspace --doc
 
     strategy:
       fail-fast: false
@@ -29,3 +34,46 @@ jobs:
         channel: [stable]
         target:
           - x86_64-unknown-linux-gnu
+
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Configure Rust compiler
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      - name: Install Kerberos libraries
+        if: contains(matrix.features, 'gssapi')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libkrb5-dev libclang-dev
+      - name: Clippy
+        run: cargo clippy --lib --tests --no-default-features --features "${{ matrix.features }}" -- -D warnings
+      - name: Tests
+        run: cargo test --lib --no-default-features --features "${{ matrix.features }}"
+
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ""
+          - tls-native-tls
+          - tls-native-tls,tls-rustls
+          - tls-rustls,gssapi
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - name: Audit dependencies
+        run: cargo audit

@@ -47,6 +47,7 @@ pub use bytes;
 pub use rasn_ldap;
 
 pub use client::*;
+pub use filter::escape_filter_value;
 pub use model::*;
 pub use options::*;
 pub use request::*;

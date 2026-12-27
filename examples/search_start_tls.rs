@@ -5,16 +5,9 @@ use ldap_rs::{LdapClient, SearchRequest, SearchRequestDerefAliases, SearchReques
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     pretty_env_logger::init_timed();
 
-    #[cfg(feature = "tls-native-tls")]
-    let options = {
-        let connector = native_tls::TlsConnector::builder()
-            .danger_accept_invalid_certs(true)
-            .build()
-            .unwrap();
-        TlsOptions::start_tls().tls_connector(connector)
-    };
-
-    #[cfg(not(feature = "tls-native-tls"))]
+    // The server certificate is verified using the system trust store.
+    // For a private CA, install its certificate there or pass a custom configuration
+    // with TlsOptions::client_config (rustls) or TlsOptions::tls_connector (native-tls).
     let options = TlsOptions::start_tls();
 
     let mut client = LdapClient::builder("ldap.forumsys.com")
